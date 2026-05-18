@@ -209,12 +209,14 @@ public:
     bool doneFirstOpt = false;
     double lastImuT_imu = -1;
     double lastImuT_opt = -1;
+    double lastQueuedImuT = -1;
 
     gtsam::ISAM2 optimizer;
     gtsam::NonlinearFactorGraph graphFactors;
     gtsam::Values graphValues;
 
     const double delta_t = 0;
+    const double minImuDt = 1e-6;
 
     int key = 1;
 
@@ -279,6 +281,8 @@ public:
     void resetParams()
     {
         lastImuT_imu = -1;
+        lastImuT_opt = -1;
+        lastQueuedImuT = -1;
         doneFirstOpt = false;
         systemInitialized = false;
     }
@@ -390,6 +394,15 @@ public:
             if (imuTime < currentCorrectionTime - delta_t)
             {
                 double dt = (lastImuT_opt < 0) ? (1.0 / 500.0) : (imuTime - lastImuT_opt);
+                if (dt <= minImuDt)
+                {
+                    RCLCPP_WARN_THROTTLE(
+                        get_logger(), *get_clock(), 2000,
+                        "Skipping non-increasing optimization IMU stamp: current %.9f, previous %.9f",
+                        imuTime, lastImuT_opt);
+                    imuQueOpt.pop_front();
+                    continue;
+                }
                 imuIntegratorOpt_->integrateMeasurement(
                         gtsam::Vector3(thisImu->linear_acceleration.x, thisImu->linear_acceleration.y, thisImu->linear_acceleration.z),
                         gtsam::Vector3(thisImu->angular_velocity.x,    thisImu->angular_velocity.y,    thisImu->angular_velocity.z), dt);
@@ -458,6 +471,14 @@ public:
                 sensor_msgs::msg::Imu *thisImu = &imuQueImu[i];
                 double imuTime = stamp2Sec(thisImu->header.stamp);
                 double dt = (lastImuQT < 0) ? (1.0 / 500.0) :(imuTime - lastImuQT);
+                if (dt <= minImuDt)
+                {
+                    RCLCPP_WARN_THROTTLE(
+                        get_logger(), *get_clock(), 2000,
+                        "Skipping non-increasing repropagation IMU stamp: current %.9f, previous %.9f",
+                        imuTime, lastImuQT);
+                    continue;
+                }
 
                 imuIntegratorImu_->integrateMeasurement(gtsam::Vector3(thisImu->linear_acceleration.x, thisImu->linear_acceleration.y, thisImu->linear_acceleration.z),
                                                         gtsam::Vector3(thisImu->angular_velocity.x,    thisImu->angular_velocity.y,    thisImu->angular_velocity.z), dt);
@@ -494,6 +515,17 @@ public:
         std::lock_guard<std::mutex> lock(mtx);
 
         sensor_msgs::msg::Imu thisImu = imuConverter(*imu_raw);
+        double imuTime = stamp2Sec(thisImu.header.stamp);
+
+        if (lastQueuedImuT >= 0 && imuTime <= lastQueuedImuT + minImuDt)
+        {
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 2000,
+                "Dropping non-increasing IMU stamp: current %.9f, previous %.9f",
+                imuTime, lastQueuedImuT);
+            return;
+        }
+        lastQueuedImuT = imuTime;
 
         imuQueOpt.push_back(thisImu);
         imuQueImu.push_back(thisImu);
@@ -501,8 +533,15 @@ public:
         if (doneFirstOpt == false)
             return;
 
-        double imuTime = stamp2Sec(thisImu.header.stamp);
         double dt = (lastImuT_imu < 0) ? (1.0 / 500.0) : (imuTime - lastImuT_imu);
+        if (dt <= minImuDt)
+        {
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 2000,
+                "Skipping non-increasing live IMU stamp: current %.9f, previous %.9f",
+                imuTime, lastImuT_imu);
+            return;
+        }
         lastImuT_imu = imuTime;
 
         // integrate this single imu message

@@ -86,6 +86,8 @@ private:
     lio_sam::msg::CloudInfo cloudInfo;
     double timeScanCur;
     double timeScanEnd;
+    double lastImuTime = -1.0;
+    const double minImuDt = 1e-6;
     std_msgs::msg::Header cloudHeader;
 
     vector<int> columnIdnCountVec;
@@ -177,8 +179,18 @@ public:
     void imuHandler(const sensor_msgs::msg::Imu::SharedPtr imuMsg)
     {
         sensor_msgs::msg::Imu thisImu = imuConverter(*imuMsg);
+        double imuTime = stamp2Sec(thisImu.header.stamp);
 
         std::lock_guard<std::mutex> lock1(imuLock);
+        if (lastImuTime >= 0.0 && imuTime <= lastImuTime + minImuDt)
+        {
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 2000,
+                "Dropping non-increasing deskew IMU stamp: current %.9f, previous %.9f",
+                imuTime, lastImuTime);
+            return;
+        }
+        lastImuTime = imuTime;
         imuQueue.push_back(thisImu);
 
         // debug IMU data
@@ -383,6 +395,14 @@ public:
 
             // integrate rotation
             double timeDiff = currentImuTime - imuTime[imuPointerCur-1];
+            if (timeDiff <= minImuDt)
+            {
+                RCLCPP_WARN_THROTTLE(
+                    get_logger(), *get_clock(), 2000,
+                    "Skipping non-increasing deskew integration stamp: current %.9f, previous %.9f",
+                    currentImuTime, imuTime[imuPointerCur-1]);
+                continue;
+            }
             imuRotX[imuPointerCur] = imuRotX[imuPointerCur-1] + angular_x * timeDiff;
             imuRotY[imuPointerCur] = imuRotY[imuPointerCur-1] + angular_y * timeDiff;
             imuRotZ[imuPointerCur] = imuRotZ[imuPointerCur-1] + angular_z * timeDiff;
@@ -499,8 +519,16 @@ public:
             *rotZCur = imuRotZ[imuPointerFront];
         } else {
             int imuPointerBack = imuPointerFront - 1;
-            double ratioFront = (pointTime - imuTime[imuPointerBack]) / (imuTime[imuPointerFront] - imuTime[imuPointerBack]);
-            double ratioBack = (imuTime[imuPointerFront] - pointTime) / (imuTime[imuPointerFront] - imuTime[imuPointerBack]);
+            double imuTimeDiff = imuTime[imuPointerFront] - imuTime[imuPointerBack];
+            if (imuTimeDiff <= minImuDt)
+            {
+                *rotXCur = imuRotX[imuPointerBack];
+                *rotYCur = imuRotY[imuPointerBack];
+                *rotZCur = imuRotZ[imuPointerBack];
+                return;
+            }
+            double ratioFront = (pointTime - imuTime[imuPointerBack]) / imuTimeDiff;
+            double ratioBack = (imuTime[imuPointerFront] - pointTime) / imuTimeDiff;
             *rotXCur = imuRotX[imuPointerFront] * ratioFront + imuRotX[imuPointerBack] * ratioBack;
             *rotYCur = imuRotY[imuPointerFront] * ratioFront + imuRotY[imuPointerBack] * ratioBack;
             *rotZCur = imuRotZ[imuPointerFront] * ratioFront + imuRotZ[imuPointerBack] * ratioBack;
